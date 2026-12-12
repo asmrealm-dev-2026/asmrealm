@@ -6,7 +6,7 @@ New-Item -ItemType Directory -Force -Path "build" | Out-Null
 nasm -f win64 -g -F cv8 -I include/ src/term_api.asm -o build/term_api.obj
 
 # 2. Assemble & link each game against term_api.obj
-$games = @("2048", "minesweeper", "snake")
+$games = @("2048", "minesweeper", "snake", "menu")
 
 foreach ($game in $games) {
     $srcFile = "src/$game.asm"
