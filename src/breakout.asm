@@ -92,7 +92,6 @@ section .data
     str_serve     db " Press SPACE to launch the ball ", 0
     str_win       db " YOU WIN! All bricks cleared! | SPACE: Play Again ", 0
     str_gameover  db " GAME OVER! | SPACE: Restart | ESC: Quit ", 0
-    str_brick     db "[  ]", 0
     str_minus_one db "-1", 0
     str_last_life db " LAST LIFE! ", 0
     str_final_score db "FINAL SCORE: ", 0
@@ -108,8 +107,12 @@ section .data
             db "#   # #   # #   # #       #   #  # #  #     #  # "
             db " ###  #   # #   # #####    ###    #   ##### #   #"
 
-    ; Paddle sprite: one char + one attr per column. The three colored zones
-    ; match paddle_hit's bounce zones (left third / middle / right third).
+    ; Ball dx after hitting each paddle column: the further from the center,
+    ; the more the ball flies to that side (+-2 = shallow, +-1 = 45 deg,
+    ; 0 = straight up)
+    paddle_dx     db -2, -2, -1, -1, 0, 1, 1, 2, 2
+
+    ; Paddle sprite: one char + one attr per column
     paddle_chars  db '<', '=', '[', '#', '#', '#', ']', '=', '>'
     paddle_attrs  db ATTR(COL_LIGHT_RED, COL_BLACK)         ; <  thruster
                   db ATTR(COL_WHITE, COL_DARK_GRAY)         ; =
@@ -122,20 +125,46 @@ section .data
                   db ATTR(COL_LIGHT_RED, COL_BLACK)         ; >  thruster
                   ; (both tables must stay exactly PADDLE_W bytes long)
 
-    ; Per-row brick colors (top row first)
+    ; Per-row brick pattern (top row first), 5 bytes each incl. terminator
+    brick_patterns db "[##]", 0
+                   db "[%%]", 0
+                   db "[==]", 0
+                   db "[++]", 0
+                   db "[::]", 0
+                   db "[--]", 0
+
+    ; Per-row hits needed to break a brick (top rows are tougher)
+    row_hp        db 3, 3, 2, 2, 1, 1
+
+    ; Per-row brick colors. Damage shows by fading:
+    ;   full hp -> bright background
+    ;   damaged -> dark background (only 3-hp bricks after their 1st hit)
+    ;   1 hp left on a hard brick -> colored outline on black
     row_attrs     db ATTR(COL_BLACK, COL_LIGHT_RED)
                   db ATTR(COL_BLACK, COL_LIGHT_MAGENTA)
                   db ATTR(COL_BLACK, COL_YELLOW)
                   db ATTR(COL_BLACK, COL_LIGHT_GREEN)
                   db ATTR(COL_BLACK, COL_LIGHT_CYAN)
                   db ATTR(COL_BLACK, COL_LIGHT_BLUE)
+    row_attrs_hurt db ATTR(COL_WHITE, COL_RED)
+                   db ATTR(COL_WHITE, COL_MAGENTA)
+                   db ATTR(COL_WHITE, COL_BROWN)
+                   db ATTR(COL_WHITE, COL_GREEN)
+                   db ATTR(COL_WHITE, COL_CYAN)
+                   db ATTR(COL_WHITE, COL_BLUE)
+    row_attrs_last db ATTR(COL_LIGHT_RED, COL_BLACK)
+                   db ATTR(COL_LIGHT_MAGENTA, COL_BLACK)
+                   db ATTR(COL_YELLOW, COL_BLACK)
+                   db ATTR(COL_LIGHT_GREEN, COL_BLACK)
+                   db ATTR(COL_LIGHT_CYAN, COL_BLACK)
+                   db ATTR(COL_LIGHT_BLUE, COL_BLACK)
 
     ; Per-row brick points (top rows are worth more)
     row_points    dd 60, 50, 40, 30, 20, 10
 
 section .bss
     ev          resb INPUT_EVENT_size
-    bricks      resb BRICK_COUNT        ; 1 = alive, 0 = destroyed
+    bricks      resb BRICK_COUNT        ; Hits left (0 = destroyed)
     bricks_left resd 1
 
     paddle_x    resd 1                  ; Leftmost column of paddle
@@ -247,10 +276,17 @@ reset_game:
     mov qword [hurt_until], 0
     mov qword [last_life_until], 0
 
+    ; Fill each row of bricks with that row's hit points
     lea rdi, [bricks]
-    mov al, 1
-    mov ecx, BRICK_COUNT
+    xor edx, edx                        ; row = 0..BRICK_ROWS-1
+.fill_row:
+    lea rax, [row_hp]
+    mov al, [rax + rdx]
+    mov ecx, BRICK_COLS
     rep stosb
+    inc edx
+    cmp edx, BRICK_ROWS
+    jl .fill_row
 
     call reset_round
 
@@ -354,9 +390,48 @@ update_game:
     ret
 
 ; ---------------------------------------------------------------------------
-; step_ball: Advances ball by 1 cell, bouncing off walls, bricks and paddle
+; step_ball: Advances ball one step. Every step moves 1 row vertically and
+; sign(dx) columns horizontally; shallow angles (|dx| = 2) get one extra
+; horizontal-only move so the ball travels 2 columns per row.
 ; ---------------------------------------------------------------------------
 step_ball:
+    push rbp
+    mov rbp, rsp
+    sub rsp, 32
+
+    ; 1. Main move: 1 row + sign(dx) columns
+    mov ecx, [ball_dx]
+    call dx_sign
+    mov ecx, eax
+    mov edx, [ball_dy]
+    call ball_move
+    call check_ball_end
+    test eax, eax
+    jnz .done
+
+    ; 2. Extra horizontal move for shallow angles
+    mov ecx, [ball_dx]
+    cmp ecx, 2
+    je .extra
+    cmp ecx, -2
+    jne .done
+.extra:
+    call dx_sign
+    mov ecx, eax
+    xor edx, edx                        ; No vertical movement
+    call ball_move
+    call check_ball_end
+
+.done:
+    leave
+    ret
+
+; ---------------------------------------------------------------------------
+; ball_move: Moves ball by at most 1 cell (ECX = dx, EDX = dy, each -1/0/+1),
+; bouncing off walls, bricks and paddle. Horizontal bounces flip [ball_dx]
+; (keeping its speed); paddle hits set [ball_dx] from paddle_dx.
+; ---------------------------------------------------------------------------
+ball_move:
     push rbp
     mov rbp, rsp
     push rbx
@@ -368,10 +443,12 @@ step_ball:
 
     mov r12d, [ball_x]
     mov r13d, [ball_y]
-    mov r14d, [ball_dx]
-    mov r15d, [ball_dy]
+    mov r14d, ecx
+    mov r15d, edx
 
     ; 1. Horizontal neighbor: side walls / bricks
+    test r14d, r14d
+    jz .check_y
     lea ecx, [r12d + r14d]
     cmp ecx, ARENA_LEFT
     jl .bounce_x
@@ -384,9 +461,12 @@ step_ball:
     call hit_brick
 .bounce_x:
     neg r14d
+    neg dword [ball_dx]
 
     ; 2. Vertical neighbor: ceiling / bricks / paddle
 .check_y:
+    test r15d, r15d
+    jz .try_move                        ; Horizontal-only move
     lea edx, [r13d + r15d]
     cmp edx, ARENA_TOP
     jl .bounce_y
@@ -406,15 +486,18 @@ step_ball:
     cmp eax, PADDLE_Y
     jne .check_diag
     mov ecx, r12d
-    mov edx, r14d
-    call paddle_hit
+    call paddle_bounce
     test eax, eax
     jz .check_diag
-    mov r14d, eax                       ; New horizontal direction
+    mov ecx, [ball_dx]                  ; New angle from hit position
+    call dx_sign
+    mov r14d, eax
     neg r15d
 
     ; 3. Diagonal neighbor: corner hits on bricks / paddle edge
 .check_diag:
+    test r14d, r14d
+    jz .try_move
     lea ecx, [r12d + r14d]
     lea edx, [r13d + r15d]
     call brick_at
@@ -422,6 +505,7 @@ step_ball:
     je .diag_paddle
     call hit_brick
     neg r14d
+    neg dword [ball_dx]
     neg r15d
     jmp .try_move
 
@@ -432,10 +516,11 @@ step_ball:
     cmp eax, PADDLE_Y
     jne .try_move
     lea ecx, [r12d + r14d]
-    mov edx, r14d
-    call paddle_hit
+    call paddle_bounce
     test eax, eax
     jz .try_move
+    mov ecx, [ball_dx]
+    call dx_sign
     mov r14d, eax
     neg r15d
 
@@ -457,8 +542,7 @@ step_ball:
     cmp edx, PADDLE_Y
     jne .do_move
     lea ecx, [r12d + r14d]
-    mov edx, r14d
-    call paddle_hit
+    call on_paddle
     test eax, eax
     jnz .store
 
@@ -469,19 +553,9 @@ step_ball:
 .store:
     mov [ball_x], r12d
     mov [ball_y], r13d
-    mov [ball_dx], r14d
+    test r15d, r15d
+    jz .done                            ; Horizontal-only move keeps ball_dy
     mov [ball_dy], r15d
-
-    ; 5. Win / lose checks
-    cmp dword [bricks_left], 0
-    jne .check_fall
-    mov dword [game_state], STATE_WIN
-    jmp .done
-
-.check_fall:
-    cmp r13d, ARENA_BOTTOM
-    jl .done
-    call lose_life
 
 .done:
     add rsp, 40
@@ -491,6 +565,42 @@ step_ball:
     pop r12
     pop rbx
     leave
+    ret
+
+; ---------------------------------------------------------------------------
+; check_ball_end: Win / lose checks after a move -> EAX = 1 if round ended
+; ---------------------------------------------------------------------------
+check_ball_end:
+    push rbp
+    mov rbp, rsp
+    sub rsp, 32
+
+    cmp dword [bricks_left], 0
+    jne .check_fall
+    mov dword [game_state], STATE_WIN
+    mov eax, 1
+    jmp .done
+
+.check_fall:
+    xor eax, eax
+    cmp dword [ball_y], ARENA_BOTTOM
+    jl .done
+    call lose_life
+    mov eax, 1
+
+.done:
+    leave
+    ret
+
+; ---------------------------------------------------------------------------
+; dx_sign: ECX = value -> EAX = -1 / 0 / +1
+; ---------------------------------------------------------------------------
+dx_sign:
+    xor eax, eax
+    test ecx, ecx
+    setg al
+    sar ecx, 31                         ; -1 if negative, else 0
+    add eax, ecx
     ret
 
 ; ---------------------------------------------------------------------------
@@ -520,11 +630,13 @@ brick_at:
     ret
 
 ; ---------------------------------------------------------------------------
-; hit_brick: EAX = brick index. Destroys brick and adds its row's points.
+; hit_brick: EAX = brick index. Takes 1 hit point; when it reaches 0 the brick
+; is destroyed and its row's points are added.
 ; ---------------------------------------------------------------------------
 hit_brick:
     lea rcx, [bricks]
-    mov byte [rcx + rax], 0
+    dec byte [rcx + rax]
+    jnz .done                           ; Hard brick still standing
     dec dword [bricks_left]
 
     xor edx, edx
@@ -533,31 +645,38 @@ hit_brick:
     lea rcx, [row_points]
     mov eax, [rcx + rax * 4]
     add [score], eax
+.done:
     ret
 
 ; ---------------------------------------------------------------------------
-; paddle_hit: ECX = x, EDX = current dx
-;   -> EAX = 0 if x misses paddle, else new dx (-1 left third, +1 right third,
-;      current dx for the middle third)
+; paddle_bounce: ECX = x. If x is on the paddle, sets [ball_dx] from the hit
+; position (further from center = shallower angle) -> EAX = 1, else EAX = 0
 ; ---------------------------------------------------------------------------
-paddle_hit:
+paddle_bounce:
     sub ecx, [paddle_x]
     jl .miss
     cmp ecx, PADDLE_W
     jge .miss
-    cmp ecx, PADDLE_W / 3
-    jl .left
-    cmp ecx, PADDLE_W - PADDLE_W / 3
-    jge .right
-    mov eax, edx
-    ret
-.left:
-    mov eax, -1
-    ret
-.right:
+    lea rax, [paddle_dx]
+    movsx eax, byte [rax + rcx]
+    mov [ball_dx], eax
     mov eax, 1
     ret
 .miss:
+    xor eax, eax
+    ret
+
+; ---------------------------------------------------------------------------
+; on_paddle: ECX = x -> EAX = 1 if x is on the paddle, else 0
+; ---------------------------------------------------------------------------
+on_paddle:
+    sub ecx, [paddle_x]
+    jl .no
+    cmp ecx, PADDLE_W
+    jge .no
+    mov eax, 1
+    ret
+.no:
     xor eax, eax
     ret
 
@@ -707,15 +826,29 @@ render_game:
     imul ebx, BRICK_COLS
     add ebx, r13d
     lea rsi, [bricks]
-    cmp byte [rsi + rbx], 0
-    je .next_col
+    movzx eax, byte [rsi + rbx]         ; EAX = hits left
+    test eax, eax
+    jz .next_col
 
-    ; Draw "[  ]" at (BRICK_X0 + col * BRICK_W, BRICK_Y0 + row)
+    ; Pick color table by damage: full / damaged / last hit point
+    lea rsi, [row_hp]
+    movzx edx, byte [rsi + r12]         ; EDX = row's full hp
+    lea rsi, [row_attrs]
+    cmp eax, edx
+    je .pick_attr
+    lea rsi, [row_attrs_last]
+    cmp eax, 1
+    je .pick_attr
+    lea rsi, [row_attrs_hurt]
+.pick_attr:
+    movzx r9d, byte [rsi + r12]
+
+    ; Draw row's pattern at (BRICK_X0 + col * BRICK_W, BRICK_Y0 + row)
     lea ecx, [r13d * BRICK_W + BRICK_X0]
     lea edx, [r12d + BRICK_Y0]
-    lea r8, [str_brick]
-    lea rsi, [row_attrs]
-    movzx r9d, byte [rsi + r12]
+    lea r8, [brick_patterns]
+    lea rax, [r12 + r12 * 4]            ; row * 5 bytes
+    add r8, rax
     call term_draw_str
 
 .next_col:
