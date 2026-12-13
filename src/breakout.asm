@@ -108,8 +108,12 @@ section .data
             db "#   # #   # #   # #       #   #  # #  #     #  # "
             db " ###  #   # #   # #####    ###    #   ##### #   #"
 
-    ; Paddle sprite: one char + one attr per column. The three colored zones
-    ; match paddle_hit's bounce zones (left third / middle / right third).
+    ; Ball dx after hitting each paddle column: the further from the center,
+    ; the more the ball flies to that side (+-2 = shallow, +-1 = 45 deg,
+    ; 0 = straight up)
+    paddle_dx     db -2, -2, -1, -1, 0, 1, 1, 2, 2
+
+    ; Paddle sprite: one char + one attr per column
     paddle_chars  db '<', '=', '[', '#', '#', '#', ']', '=', '>'
     paddle_attrs  db ATTR(COL_LIGHT_RED, COL_BLACK)         ; <  thruster
                   db ATTR(COL_WHITE, COL_DARK_GRAY)         ; =
@@ -354,9 +358,48 @@ update_game:
     ret
 
 ; ---------------------------------------------------------------------------
-; step_ball: Advances ball by 1 cell, bouncing off walls, bricks and paddle
+; step_ball: Advances ball one step. Every step moves 1 row vertically and
+; sign(dx) columns horizontally; shallow angles (|dx| = 2) get one extra
+; horizontal-only move so the ball travels 2 columns per row.
 ; ---------------------------------------------------------------------------
 step_ball:
+    push rbp
+    mov rbp, rsp
+    sub rsp, 32
+
+    ; 1. Main move: 1 row + sign(dx) columns
+    mov ecx, [ball_dx]
+    call dx_sign
+    mov ecx, eax
+    mov edx, [ball_dy]
+    call ball_move
+    call check_ball_end
+    test eax, eax
+    jnz .done
+
+    ; 2. Extra horizontal move for shallow angles
+    mov ecx, [ball_dx]
+    cmp ecx, 2
+    je .extra
+    cmp ecx, -2
+    jne .done
+.extra:
+    call dx_sign
+    mov ecx, eax
+    xor edx, edx                        ; No vertical movement
+    call ball_move
+    call check_ball_end
+
+.done:
+    leave
+    ret
+
+; ---------------------------------------------------------------------------
+; ball_move: Moves ball by at most 1 cell (ECX = dx, EDX = dy, each -1/0/+1),
+; bouncing off walls, bricks and paddle. Horizontal bounces flip [ball_dx]
+; (keeping its speed); paddle hits set [ball_dx] from paddle_dx.
+; ---------------------------------------------------------------------------
+ball_move:
     push rbp
     mov rbp, rsp
     push rbx
@@ -368,10 +411,12 @@ step_ball:
 
     mov r12d, [ball_x]
     mov r13d, [ball_y]
-    mov r14d, [ball_dx]
-    mov r15d, [ball_dy]
+    mov r14d, ecx
+    mov r15d, edx
 
     ; 1. Horizontal neighbor: side walls / bricks
+    test r14d, r14d
+    jz .check_y
     lea ecx, [r12d + r14d]
     cmp ecx, ARENA_LEFT
     jl .bounce_x
@@ -384,9 +429,12 @@ step_ball:
     call hit_brick
 .bounce_x:
     neg r14d
+    neg dword [ball_dx]
 
     ; 2. Vertical neighbor: ceiling / bricks / paddle
 .check_y:
+    test r15d, r15d
+    jz .try_move                        ; Horizontal-only move
     lea edx, [r13d + r15d]
     cmp edx, ARENA_TOP
     jl .bounce_y
@@ -406,15 +454,18 @@ step_ball:
     cmp eax, PADDLE_Y
     jne .check_diag
     mov ecx, r12d
-    mov edx, r14d
-    call paddle_hit
+    call paddle_bounce
     test eax, eax
     jz .check_diag
-    mov r14d, eax                       ; New horizontal direction
+    mov ecx, [ball_dx]                  ; New angle from hit position
+    call dx_sign
+    mov r14d, eax
     neg r15d
 
     ; 3. Diagonal neighbor: corner hits on bricks / paddle edge
 .check_diag:
+    test r14d, r14d
+    jz .try_move
     lea ecx, [r12d + r14d]
     lea edx, [r13d + r15d]
     call brick_at
@@ -422,6 +473,7 @@ step_ball:
     je .diag_paddle
     call hit_brick
     neg r14d
+    neg dword [ball_dx]
     neg r15d
     jmp .try_move
 
@@ -432,10 +484,11 @@ step_ball:
     cmp eax, PADDLE_Y
     jne .try_move
     lea ecx, [r12d + r14d]
-    mov edx, r14d
-    call paddle_hit
+    call paddle_bounce
     test eax, eax
     jz .try_move
+    mov ecx, [ball_dx]
+    call dx_sign
     mov r14d, eax
     neg r15d
 
@@ -457,8 +510,7 @@ step_ball:
     cmp edx, PADDLE_Y
     jne .do_move
     lea ecx, [r12d + r14d]
-    mov edx, r14d
-    call paddle_hit
+    call on_paddle
     test eax, eax
     jnz .store
 
@@ -469,19 +521,9 @@ step_ball:
 .store:
     mov [ball_x], r12d
     mov [ball_y], r13d
-    mov [ball_dx], r14d
+    test r15d, r15d
+    jz .done                            ; Horizontal-only move keeps ball_dy
     mov [ball_dy], r15d
-
-    ; 5. Win / lose checks
-    cmp dword [bricks_left], 0
-    jne .check_fall
-    mov dword [game_state], STATE_WIN
-    jmp .done
-
-.check_fall:
-    cmp r13d, ARENA_BOTTOM
-    jl .done
-    call lose_life
 
 .done:
     add rsp, 40
@@ -491,6 +533,42 @@ step_ball:
     pop r12
     pop rbx
     leave
+    ret
+
+; ---------------------------------------------------------------------------
+; check_ball_end: Win / lose checks after a move -> EAX = 1 if round ended
+; ---------------------------------------------------------------------------
+check_ball_end:
+    push rbp
+    mov rbp, rsp
+    sub rsp, 32
+
+    cmp dword [bricks_left], 0
+    jne .check_fall
+    mov dword [game_state], STATE_WIN
+    mov eax, 1
+    jmp .done
+
+.check_fall:
+    xor eax, eax
+    cmp dword [ball_y], ARENA_BOTTOM
+    jl .done
+    call lose_life
+    mov eax, 1
+
+.done:
+    leave
+    ret
+
+; ---------------------------------------------------------------------------
+; dx_sign: ECX = value -> EAX = -1 / 0 / +1
+; ---------------------------------------------------------------------------
+dx_sign:
+    xor eax, eax
+    test ecx, ecx
+    setg al
+    sar ecx, 31                         ; -1 if negative, else 0
+    add eax, ecx
     ret
 
 ; ---------------------------------------------------------------------------
@@ -536,28 +614,34 @@ hit_brick:
     ret
 
 ; ---------------------------------------------------------------------------
-; paddle_hit: ECX = x, EDX = current dx
-;   -> EAX = 0 if x misses paddle, else new dx (-1 left third, +1 right third,
-;      current dx for the middle third)
+; paddle_bounce: ECX = x. If x is on the paddle, sets [ball_dx] from the hit
+; position (further from center = shallower angle) -> EAX = 1, else EAX = 0
 ; ---------------------------------------------------------------------------
-paddle_hit:
+paddle_bounce:
     sub ecx, [paddle_x]
     jl .miss
     cmp ecx, PADDLE_W
     jge .miss
-    cmp ecx, PADDLE_W / 3
-    jl .left
-    cmp ecx, PADDLE_W - PADDLE_W / 3
-    jge .right
-    mov eax, edx
-    ret
-.left:
-    mov eax, -1
-    ret
-.right:
+    lea rax, [paddle_dx]
+    movsx eax, byte [rax + rcx]
+    mov [ball_dx], eax
     mov eax, 1
     ret
 .miss:
+    xor eax, eax
+    ret
+
+; ---------------------------------------------------------------------------
+; on_paddle: ECX = x -> EAX = 1 if x is on the paddle, else 0
+; ---------------------------------------------------------------------------
+on_paddle:
+    sub ecx, [paddle_x]
+    jl .no
+    cmp ecx, PADDLE_W
+    jge .no
+    mov eax, 1
+    ret
+.no:
     xor eax, eax
     ret
 
