@@ -92,7 +92,6 @@ section .data
     str_serve     db " Press SPACE to launch the ball ", 0
     str_win       db " YOU WIN! All bricks cleared! | SPACE: Play Again ", 0
     str_gameover  db " GAME OVER! | SPACE: Restart | ESC: Quit ", 0
-    str_brick     db "[  ]", 0
     str_minus_one db "-1", 0
     str_last_life db " LAST LIFE! ", 0
     str_final_score db "FINAL SCORE: ", 0
@@ -126,20 +125,46 @@ section .data
                   db ATTR(COL_LIGHT_RED, COL_BLACK)         ; >  thruster
                   ; (both tables must stay exactly PADDLE_W bytes long)
 
-    ; Per-row brick colors (top row first)
+    ; Per-row brick pattern (top row first), 5 bytes each incl. terminator
+    brick_patterns db "[##]", 0
+                   db "[%%]", 0
+                   db "[==]", 0
+                   db "[++]", 0
+                   db "[::]", 0
+                   db "[--]", 0
+
+    ; Per-row hits needed to break a brick (top rows are tougher)
+    row_hp        db 3, 3, 2, 2, 1, 1
+
+    ; Per-row brick colors. Damage shows by fading:
+    ;   full hp -> bright background
+    ;   damaged -> dark background (only 3-hp bricks after their 1st hit)
+    ;   1 hp left on a hard brick -> colored outline on black
     row_attrs     db ATTR(COL_BLACK, COL_LIGHT_RED)
                   db ATTR(COL_BLACK, COL_LIGHT_MAGENTA)
                   db ATTR(COL_BLACK, COL_YELLOW)
                   db ATTR(COL_BLACK, COL_LIGHT_GREEN)
                   db ATTR(COL_BLACK, COL_LIGHT_CYAN)
                   db ATTR(COL_BLACK, COL_LIGHT_BLUE)
+    row_attrs_hurt db ATTR(COL_WHITE, COL_RED)
+                   db ATTR(COL_WHITE, COL_MAGENTA)
+                   db ATTR(COL_WHITE, COL_BROWN)
+                   db ATTR(COL_WHITE, COL_GREEN)
+                   db ATTR(COL_WHITE, COL_CYAN)
+                   db ATTR(COL_WHITE, COL_BLUE)
+    row_attrs_last db ATTR(COL_LIGHT_RED, COL_BLACK)
+                   db ATTR(COL_LIGHT_MAGENTA, COL_BLACK)
+                   db ATTR(COL_YELLOW, COL_BLACK)
+                   db ATTR(COL_LIGHT_GREEN, COL_BLACK)
+                   db ATTR(COL_LIGHT_CYAN, COL_BLACK)
+                   db ATTR(COL_LIGHT_BLUE, COL_BLACK)
 
     ; Per-row brick points (top rows are worth more)
     row_points    dd 60, 50, 40, 30, 20, 10
 
 section .bss
     ev          resb INPUT_EVENT_size
-    bricks      resb BRICK_COUNT        ; 1 = alive, 0 = destroyed
+    bricks      resb BRICK_COUNT        ; Hits left (0 = destroyed)
     bricks_left resd 1
 
     paddle_x    resd 1                  ; Leftmost column of paddle
@@ -251,10 +276,17 @@ reset_game:
     mov qword [hurt_until], 0
     mov qword [last_life_until], 0
 
+    ; Fill each row of bricks with that row's hit points
     lea rdi, [bricks]
-    mov al, 1
-    mov ecx, BRICK_COUNT
+    xor edx, edx                        ; row = 0..BRICK_ROWS-1
+.fill_row:
+    lea rax, [row_hp]
+    mov al, [rax + rdx]
+    mov ecx, BRICK_COLS
     rep stosb
+    inc edx
+    cmp edx, BRICK_ROWS
+    jl .fill_row
 
     call reset_round
 
@@ -598,11 +630,13 @@ brick_at:
     ret
 
 ; ---------------------------------------------------------------------------
-; hit_brick: EAX = brick index. Destroys brick and adds its row's points.
+; hit_brick: EAX = brick index. Takes 1 hit point; when it reaches 0 the brick
+; is destroyed and its row's points are added.
 ; ---------------------------------------------------------------------------
 hit_brick:
     lea rcx, [bricks]
-    mov byte [rcx + rax], 0
+    dec byte [rcx + rax]
+    jnz .done                           ; Hard brick still standing
     dec dword [bricks_left]
 
     xor edx, edx
@@ -611,6 +645,7 @@ hit_brick:
     lea rcx, [row_points]
     mov eax, [rcx + rax * 4]
     add [score], eax
+.done:
     ret
 
 ; ---------------------------------------------------------------------------
@@ -791,15 +826,29 @@ render_game:
     imul ebx, BRICK_COLS
     add ebx, r13d
     lea rsi, [bricks]
-    cmp byte [rsi + rbx], 0
-    je .next_col
+    movzx eax, byte [rsi + rbx]         ; EAX = hits left
+    test eax, eax
+    jz .next_col
 
-    ; Draw "[  ]" at (BRICK_X0 + col * BRICK_W, BRICK_Y0 + row)
+    ; Pick color table by damage: full / damaged / last hit point
+    lea rsi, [row_hp]
+    movzx edx, byte [rsi + r12]         ; EDX = row's full hp
+    lea rsi, [row_attrs]
+    cmp eax, edx
+    je .pick_attr
+    lea rsi, [row_attrs_last]
+    cmp eax, 1
+    je .pick_attr
+    lea rsi, [row_attrs_hurt]
+.pick_attr:
+    movzx r9d, byte [rsi + r12]
+
+    ; Draw row's pattern at (BRICK_X0 + col * BRICK_W, BRICK_Y0 + row)
     lea ecx, [r13d * BRICK_W + BRICK_X0]
     lea edx, [r12d + BRICK_Y0]
-    lea r8, [str_brick]
-    lea rsi, [row_attrs]
-    movzx r9d, byte [rsi + r12]
+    lea r8, [brick_patterns]
+    lea rax, [r12 + r12 * 4]            ; row * 5 bytes
+    add r8, rax
     call term_draw_str
 
 .next_col:
