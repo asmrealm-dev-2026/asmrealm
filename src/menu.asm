@@ -27,7 +27,7 @@ section .data
     game2       db "  Minesweeper       ", 0
     game3       db "  Breakout          ", 0
     game4       db "  2048              ", 0
-    game5       db "  ???               ", 0
+    game5       db "  PathFill          ", 0
 
     games       dq game1, game2, game3, game4, game5
     GAME_COUNT  equ ($ - games) / 8
@@ -36,7 +36,10 @@ section .data
     snake_exe       db "snake.exe", 0
     mines_exe       db "minesweeper.exe", 0
     breakout_exe    db "breakout.exe", 0
-    executables     dq snake_exe, mines_exe, breakout_exe
+    puzzle_exe      db "2048.exe", 0
+    pathfill_exe    db "pathfill.exe", 0
+
+    executables     dq snake_exe, mines_exe, breakout_exe, puzzle_exe, pathfill_exe
 
     AVAILABLE_COUNT equ ($ - executables) / 8
 
