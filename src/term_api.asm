@@ -6,6 +6,8 @@ bits 64
 extern GetStdHandle
 extern GetConsoleMode
 extern SetConsoleMode
+extern GetConsoleOutputCP
+extern SetConsoleOutputCP
 extern SetConsoleScreenBufferSize
 extern SetConsoleWindowInfo
 extern WriteConsoleA
@@ -33,6 +35,7 @@ section .bss
     hIn         resq 1
     origOutMode resd 1
     origInMode  resd 1
+    origOutCP   resd 1
     bytesWritten resd 1
     numEvents   resd 1
 
@@ -57,6 +60,18 @@ term_init:
     mov rbp, rsp
     sub rsp, 48                 ; 32 shadow + 16 local/alignment
 
+    ; Save original output code page
+    call GetConsoleOutputCP
+    mov [origOutCP], eax
+
+    ; Use CP437 for box-drawing characters
+    test eax, eax
+    jz .skip_cp
+
+    mov ecx, 437
+    call SetConsoleOutputCP
+
+.skip_cp:
     ; 1. Get Handles
     mov ecx, STD_OUTPUT_HANDLE
     call GetStdHandle
@@ -139,10 +154,14 @@ term_shutdown:
     mov edx, [origOutMode]
     call SetConsoleMode
 
-    mov rcx, [hIn]
-    mov edx, [origInMode]
-    call SetConsoleMode
+    ; Restore original output code page
+    mov ecx, [origOutCP]
+    test ecx, ecx
+    jz .done
 
+    call SetConsoleOutputCP
+
+.done:
     leave
     ret
 
